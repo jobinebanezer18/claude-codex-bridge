@@ -7,7 +7,9 @@ const allowedTools = new Set([
   'bridge_context', 'bridge_connection_status', 'bridge_doctor', 'bridge_work', 'bridge_inbox', 'bridge_status',
   'bridge_acknowledge', 'bridge_send_now', 'bridge_reply_now',
   'bridge_save_verdict', 'bridge_send_saved_verdict', 'bridge_team_send',
+  'bridge_claude_team', 'bridge_claude_send', 'bridge_claude_status',
 ]);
+const workerActions = { bridge_claude_team: 'list', bridge_claude_send: 'send', bridge_claude_status: 'status' };
 
 function pairedProject(data, threadId, loadProject) {
   const matches = readdirSync(data)
@@ -17,7 +19,7 @@ function pairedProject(data, threadId, loadProject) {
       try { return loadProject(path).x1?.session === threadId; }
       catch { return false; }
     });
-  if (matches.length !== 1) throw new Error('This Codex thread needs exactly one Relay Desk pairing as the Codex lead to use the fallback.');
+  if (matches.length !== 1) throw new Error('This operation requires the paired Codex lead. Workers can contact named Claude teammates using bridge_claude_send and their dispatchId.');
   return matches[0];
 }
 
@@ -44,27 +46,30 @@ try {
   const source = resolve(process.env.CLAUDE_CODEX_BRIDGE_DIR || join(data, 'source'));
   const entry = join(source, 'src', 'main.mjs');
   if (!existsSync(entry)) throw new Error('Set CLAUDE_CODEX_BRIDGE_DIR to the installed bridge source directory.');
-  const { loadProject } = await import(pathToFileURL(join(source, 'src', 'project.mjs')).href);
-  const pair = pairedProject(data, threadId, loadProject);
   const args = await argumentsFromStdin();
-  const sdk = join(source, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client');
-  const [{ Client }, { StdioClientTransport }] = await Promise.all([
-    import(pathToFileURL(join(sdk, 'index.js')).href),
-    import(pathToFileURL(join(sdk, 'stdio.js')).href),
-  ]);
-  const client = new Client({ name: 'relay-desk-codex-skill', version: '1.0.0' });
-  try {
-    await client.connect(new StdioClientTransport({
-      command: process.execPath,
-      args: [entry, 'mcp', pair, 'x1', threadId],
-      stderr: 'ignore',
-    }));
-    const response = await client.callTool({ name, arguments: args });
-    const output = response.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n');
-    if (response.isError) throw new Error(output || 'Relay Desk rejected the tool call.');
-    console.log(output);
-  } finally {
-    await client.close();
+  if (Object.hasOwn(workerActions, name) && args.dispatchId) {
+    const [{ readDirectReceipt }, { requestWorkerClaudeTeam }] = await Promise.all([
+      import(pathToFileURL(join(source, 'src', 'dispatch.mjs')).href),
+      import(pathToFileURL(join(source, 'src', 'live.mjs')).href),
+    ]);
+    const token = readDirectReceipt(data, args.dispatchId, threadId);
+    console.log(JSON.stringify(await requestWorkerClaudeTeam(data, threadId, workerActions[name], args, token)));
+  } else {
+    const { loadProject } = await import(pathToFileURL(join(source, 'src', 'project.mjs')).href);
+    const pair = pairedProject(data, threadId, loadProject);
+    const sdk = join(source, 'node_modules', '@modelcontextprotocol', 'sdk', 'dist', 'esm', 'client');
+    const [{ Client }, { StdioClientTransport }] = await Promise.all([
+      import(pathToFileURL(join(sdk, 'index.js')).href),
+      import(pathToFileURL(join(sdk, 'stdio.js')).href),
+    ]);
+    const client = new Client({ name: 'relay-desk-codex-skill', version: '1.0.0' });
+    try {
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'mcp', pair, 'x1', threadId], stderr: 'ignore' }));
+      const response = await client.callTool({ name, arguments: args });
+      const output = response.content.filter((item) => item.type === 'text').map((item) => item.text).join('\n');
+      if (response.isError) throw new Error(output || 'Relay Desk rejected the tool call.');
+      console.log(output);
+    } finally { await client.close(); }
   }
 } catch (error) {
   console.error(error.message);

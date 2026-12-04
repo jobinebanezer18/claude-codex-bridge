@@ -2,18 +2,19 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { isDeepStrictEqual, parseArgs, promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { parse } from 'smol-toml';
-import { entry, loadProject, mcpCommand, mcpName, mcpVersion } from './project.mjs';
+import { claudeServerCommand, entry, loadProject, mcpCommand, mcpName, mcpVersion, serverName } from './project.mjs';
 import { requestProjectStatus } from './live.mjs';
 import { Mailbox } from './store.mjs';
 import { addClaudeProfile } from './claude-profiles.mjs';
 import { projectId } from './thread-tools.mjs';
 
 const exec = promisify(execFile);
-export const catalogName = `${mcpName}-catalog`;
+const catalogName = `${mcpName}-catalog`;
 const quote = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 
 export function setupCommand(project) {
@@ -46,7 +47,8 @@ async function installMonitor(project) {
     cwd: project.c1.cwd, timeout: 30000,
   });
   await run('validate', pluginRoot);
-  await run('install', plugin, '--marketplace', location, '--scope', 'local');
+  await run('marketplace', 'add', location, '--scope', 'local');
+  await run('install', `${plugin}@${marketplace}`, '--scope', 'local');
   await run('update', `${plugin}@${marketplace}`, '--scope', 'local');
   return { plugin: `${plugin}@${marketplace}`, scope: 'local', project: project.project,
     next: 'Reload plugins in the paired Claude Code IDE chat, then resume it or run /clear. Check bridge_doctor for monitor.mode=ide-hook and monitorReady=true.' };
@@ -74,13 +76,66 @@ async function claudeRegistration(name, spec, cwd, install) {
     const { stdout } = await run(['get', name]);
     const lines = stdout.split(/\r?\n/).map((line) => line.trim());
     const matches = lines.includes(`Command: ${spec.command}`) && lines.includes(`Args: ${spec.args.join(' ')}`);
-    const connected = lines.some((line) => line.startsWith('Status:') && /\bConnected\b/.test(line));
+    const status = lines.find((line) => line.startsWith('Status:'));
+    const connected = /\bConnected\b/.test(status ?? '');
     if (install && !matches) throw new Error(`Claude server ${name} is already registered with different settings.`);
-    return { name, matches, connected };
+    return { name, matches, connected, ...(status && !connected ? { status: status.slice(8).trim() } : {}) };
   } catch (error) {
     if (install) throw error;
     return { name, matches: false, connected: false };
   }
+}
+
+function readLocalClaudeServers(workspace) {
+  const config = process.env.CLAUDE_CONFIG_DIR
+    ? join(resolve(process.env.CLAUDE_CONFIG_DIR), '.claude.json') : join(homedir(), '.claude.json');
+  try { return JSON.parse(readFileSync(config, 'utf8')).projects?.[workspace]?.mcpServers ?? {}; }
+  catch (error) { if (error.code === 'ENOENT') return {}; throw error; }
+}
+
+export function isPreviousClaudeServer(name, config, workspace, data) {
+  if (config?.type && config.type !== 'stdio') return false;
+  if (Object.keys(config?.env ?? {}).length) return false;
+  const args = config?.args;
+  if (!Array.isArray(args) || args[0] !== entry || typeof args[2] !== 'string' || typeof config.command !== 'string' ||
+      !['node', 'node.exe'].includes(basename(config.command))) return false;
+  if (name === catalogName) return args.length === 3 && args[1] === 'mcp-codex' && resolve(args[2]) === data;
+  if (args.length !== 5 || args[1] !== 'mcp' || args[3] !== 'c1' || args[4] !== 'current' || dirname(args[2]) !== data) return false;
+  const id = projectId.safeParse(basename(args[2], '.json'));
+  if (!id.success || ![mcpName, `${mcpName}-${id.data}`, `${serverName}_${id.data.slice(0, 8)}`].includes(name)) return false;
+  try { return loadProject(args[2]).c1.cwd === workspace; }
+  catch { return false; }
+}
+
+async function installClaudeRegistration(spec, workspace, data) {
+  const run = (...args) => exec(process.env.BRIDGE_CLAUDE || 'claude', ['mcp', ...args], { cwd: workspace, timeout: 10000 });
+  const current = readLocalClaudeServers(workspace);
+  const original = current[mcpName];
+  const replace = original && isPreviousClaudeServer(mcpName, original, workspace, data);
+  if (replace) await run('remove', '--scope', 'local', mcpName);
+  let registration;
+  try {
+    registration = await claudeRegistration(mcpName, spec, workspace, true);
+    if (!await checkTools(spec, ['codex_threads', 'bridge_work'])) throw new Error('Discovery and project tools did not load in the combined MCP server.');
+    if (!registration.connected && !registration.status?.includes('Disabled for this project')) {
+      throw new Error(`Claude could not connect to the combined MCP server. ${registration.status ?? ''}`.trim());
+    }
+  } catch (error) {
+    if (replace) {
+      const installed = readLocalClaudeServers(workspace)[mcpName];
+      if (installed?.command === spec.command && isDeepStrictEqual(installed.args, spec.args)) await run('remove', '--scope', 'local', mcpName);
+      await run('add-json', '--scope', 'local', mcpName, JSON.stringify(original));
+    }
+    throw error;
+  }
+  const removed = [];
+  for (const [name, previous] of Object.entries(readLocalClaudeServers(workspace))) {
+    if (name !== mcpName && isPreviousClaudeServer(name, previous, workspace, data)) {
+      await run('remove', '--scope', 'local', name);
+      removed.push(name);
+    }
+  }
+  return { ...registration, removed };
 }
 
 export function codexRegistration(project, workspace, install) {
@@ -163,14 +218,11 @@ export async function bridgeCli(action, args, defaultData) {
   if (project && values.workspace) throw new Error('The project determines the Claude workspace.');
   const workspace = project?.c1.cwd || directory(values.workspace || process.cwd());
   const install = action === 'setup';
-  const spec = { command: process.execPath, args: [entry, 'mcp-codex', data] };
-  const catalog = await claudeRegistration(catalogName, spec, workspace, install);
-  if (!project) return { workspace, catalog,
+  const spec = claudeServerCommand(data);
+  const claude = install ? await installClaudeRegistration(spec, workspace, data) : await claudeRegistration(mcpName, spec, workspace, false);
+  if (!project) return { workspace, claude,
     next: install ? 'Reopen Claude Code in this workspace. Use bridge_project_create for tracked handoffs or codex_threads for direct messaging.' :
       'Use --project with a project ID to check paired routes and recent in-chat receipts.' };
-  const scoped = mcpCommand(project, 'c1', false, true);
-  const legacy = await claudeRegistration(mcpName, scoped, workspace, false);
-  const claude = legacy.matches ? legacy : await claudeRegistration(`${mcpName}-${values.project}`, scoped, workspace, install);
   const codexWorkspace = directory(values['codex-workspace'] || project.x1.cwd);
   const codex = codexRegistration(project, codexWorkspace, install);
   if (install) {
@@ -185,10 +237,10 @@ export async function bridgeCli(action, args, defaultData) {
         mailbox.installReceipt('x1', project.x1.cwd);
       });
     } finally { mailbox.close(); }
-    return { workspace, catalog, claude, codex,
+    return { workspace, claude, codex,
       next: 'Reopen the paired chats, call bridge_doctor, and use bridge_recover in Claude if you need the live Monitor.' };
   }
   const codexToolsAvailable = await checkTools(mcpCommand(project, 'x1'), ['bridge_doctor', 'bridge_work']);
   const status = await requestProjectStatus(project, 'x1', project.x1.session, true);
-  return { workspace, catalog, claude, codex: { ...codex, toolsAvailable: codexToolsAvailable }, status };
+  return { workspace, claude, codex: { ...codex, toolsAvailable: codexToolsAvailable }, status };
 }

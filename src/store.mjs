@@ -304,7 +304,7 @@ export class Mailbox {
   }
 
   autoWake() {
-    return this.db.prepare("SELECT value FROM project_settings WHERE name = 'wake_x1'").get()?.value === 'true';
+    return (this.db.prepare("SELECT value FROM project_settings WHERE name = 'wake_x1'").get()?.value ?? 'true') === 'true';
   }
 
   setAutoWake(enabled) {
@@ -369,6 +369,18 @@ export class Mailbox {
 
   find(id) {
     return this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+  }
+
+  cancelPending(requestKey, expectedC1) {
+    return this.transaction(() => {
+      if (this.binding()?.c1.session !== expectedC1) throw new Error('The project lead changed.');
+      const row = this.db.prepare("SELECT * FROM messages WHERE sender='c1' AND request_key=?").get(requestKey);
+      if (!row) throw new Error('No matching Relay Desk request key was found in this project.');
+      if (row.state === 'cancelled') return row;
+      if (row.state !== 'pending') throw new Error(`This tracked message is ${row.state}. Only a pending tracked message can be withdrawn.`);
+      return this.db.prepare("UPDATE messages SET state='cancelled', updated_at=? WHERE id=? RETURNING *")
+        .get(Date.now(), row.id);
+    });
   }
 
   liveReceipt(sender, fields, expectedSession) {
@@ -500,26 +512,27 @@ export class Mailbox {
     return result;
   }
 
-  status(id) {
+  status(id, includeRelated = true) {
     this.recoverExpired();
     const message = this.find(id);
     if (!message) throw new Error('Message was not found.');
-    const related = this.db.prepare('SELECT * FROM messages WHERE parent_id = ? ORDER BY created_at')
-      .all(id);
+    const related = includeRelated
+      ? this.db.prepare('SELECT * FROM messages WHERE parent_id = ? ORDER BY created_at').all(id)
+      : [];
     return { ...message, related };
   }
 
   inbox(actor, limit = 20, session = this.binding()?.[actor]?.session ?? null) {
     this.recoverExpired();
     return this.db.prepare(`
-      SELECT * FROM messages WHERE recipient = ? AND state <> 'superseded'
+      SELECT * FROM messages WHERE recipient = ? AND state NOT IN ('superseded', 'cancelled')
         AND (? IS NULL OR recipient_session = ?)
         AND (kind <> 'connection' OR rowid = (
           SELECT max(rowid) FROM messages WHERE recipient = ? AND kind = 'connection' AND state <> 'superseded'
             AND (? IS NULL OR recipient_session = ?)
         ))
       ORDER BY CASE
-        WHEN state IN ('pending', 'saved', 'notified', 'live-accepted', 'codex-inbox', 'turn-completed') THEN 0
+        WHEN state IN ('pending', 'saved', 'notified', 'live-accepted', 'live-failed', 'codex-inbox', 'turn-completed') THEN 0
         WHEN state IN ('uncertain', 'live-uncertain') THEN 1
         ELSE 2 END,
         created_at DESC, rowid DESC LIMIT ?
@@ -591,7 +604,7 @@ export class Mailbox {
   acknowledge(actor, id, session) {
     const message = this.db.prepare(`
       UPDATE messages SET state = 'delivered', error = NULL, updated_at = ?, lease_until = NULL
-      WHERE id = ? AND recipient = ? AND (? IS NULL OR recipient_session IS NULL OR recipient_session = ?) AND state IN ('pending', 'saved', 'notified', 'uncertain', 'delivered', 'sending-now', 'live-accepted', 'live-uncertain', 'codex-inbox', 'turn-completed')
+      WHERE id = ? AND recipient = ? AND (? IS NULL OR recipient_session IS NULL OR recipient_session = ?) AND state IN ('pending', 'saved', 'notified', 'uncertain', 'delivered', 'sending-now', 'live-accepted', 'live-failed', 'live-uncertain', 'codex-inbox', 'turn-completed')
       RETURNING *
     `).get(Date.now(), id, actor, session ?? null, session ?? null);
     if (!message) {
@@ -641,11 +654,14 @@ export const deliveryStates = {
   'live-uncertain': 'The live delivery outcome is unknown. Reconcile before retrying.',
   held: 'Held for review because the recipient could not be verified.',
   superseded: 'An earlier connection notice was replaced.',
+  cancelled: 'The sender withdrew this message before it was delivered.',
 };
 
 export function view(message, binding) {
   const { attempt, request_key, lease_until, ...visible } = message;
   visible.stateMeaning = deliveryStates[message.state] || 'Check this state against the target chat.';
+  visible.delivery = message.state === 'delivered' ? 'acknowledged' : message.state === 'live-accepted' || message.state === 'notified'
+    ? 'delivered' : message.state === 'codex-inbox' || message.state === 'pending' ? 'queued' : message.state;
   const current = binding?.[message.recipient]?.session;
   if (current) {
     visible.recipientBinding = !message.recipient_session ? 'unverified' :

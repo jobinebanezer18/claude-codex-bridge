@@ -3,7 +3,17 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 
+const queueFile = process.env.FIXTURE_BOARD_QUEUE;
+const readQueue = () => JSON.parse(readFileSync(queueFile, 'utf8'));
+if (process.argv[2] === 'queue' && queueFile) {
+  const entries = readQueue();
+  entries.push({ id: randomUUID(), threadId: process.argv[4], input: [{ type: 'text', text: process.argv[6] }] });
+  writeFileSync(queueFile, JSON.stringify(entries));
+  process.exit(0);
+}
+
 if (process.argv[2] === 'queue' && process.env.FIXTURE_NATIVE_QUEUE) {
+  if (process.env.FIXTURE_REQUIRE_RESUME && !process.argv.slice(7).includes('--resume')) process.exit(1);
   appendFileSync(process.env.FIXTURE_NATIVE_QUEUE, process.argv[6]);
   process.exit(0);
 }
@@ -14,10 +24,35 @@ const thread = (id) => ({ id, cwd: process.cwd(), status: { type: process.env.FI
 for await (const line of lines) {
   const { method, id, params } = JSON.parse(line);
   const respond = (result) => send({ id, result });
+  if (queueFile && method === 'thread/queue/list') {
+    respond({ data: readQueue().filter((item) => item.threadId === params.threadId), nextCursor: null });
+    continue;
+  }
+  if (queueFile && method === 'thread/queue/delete') {
+    const entries = readQueue();
+    const keep = entries.filter((item) => !(item.threadId === params.threadId && item.id === params.queuedSubmissionId));
+    writeFileSync(queueFile, JSON.stringify(keep));
+    respond({ deleted: entries.length !== keep.length });
+    continue;
+  }
+  if (queueFile && method === 'thread/read') {
+    const row = JSON.parse(readFileSync(process.env.FIXTURE_CATALOG, 'utf8')).find((item) => item.id === params.threadId);
+    respond({ thread: { ...thread(params.threadId), ...row } });
+    continue;
+  }
   if (process.env.FIXTURE_CATALOG && ['thread/list', 'thread/start', 'thread/inject_items', 'thread/name/set'].includes(method)) {
     const file = process.env.FIXTURE_CATALOG;
     const catalog = JSON.parse(readFileSync(file,'utf8'));
-    if (method === 'thread/list') respond({ data: params.archived ? [] : catalog.filter((row) => !row.hidden), nextCursor: null });
+    if (method === 'thread/list') {
+      if (process.env.FIXTURE_REQUIRE_EXACT_THREAD_LOOKUP &&
+          !(params.includedThreadIds?.length === 1 && params.limit === 1 && params.currentAccountOnly && !params.archived)) {
+        send({ id, error: { message: 'The fixture rejected an unbounded lookup.' } });
+        continue;
+      }
+      const matching = catalog.filter((row) => !row.hidden && !!row.archived === !!params.archived &&
+        (!params.includedThreadIds || params.includedThreadIds.includes(row.id)));
+      respond({ data: matching, nextCursor: null });
+    }
     if (method === 'thread/start') {
       const created = { ...thread(randomUUID()), cwd: params.cwd, updatedAt: Date.now() / 1000, hidden: true };
       catalog.push(created);

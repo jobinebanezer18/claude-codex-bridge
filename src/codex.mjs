@@ -14,6 +14,8 @@ const turnTimeout = 30 * 60 * 1000;
 const clients = new Set();
 const activeTurns = new Map();
 const exec = promisify(execFile);
+const catalogSourceKinds = ['cli', 'vscode', 'exec', 'appServer', 'subAgent', 'subAgentReview',
+  'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther', 'unknown'];
 
 export function closeCodexClients() {
   for (const client of clients) client.close();
@@ -81,9 +83,10 @@ export class CodexRpc {
     });
   }
 
-  async start() {
+  async start(capabilities) {
     await this.request('initialize', {
       clientInfo: { name: mcpName, title: mcpTitle, version: mcpVersion },
+      capabilities,
     });
     this.write({ method: 'initialized' });
   }
@@ -119,27 +122,49 @@ export function codexThreads(explicit) {
     : new CodexRpc(), !!socket);
 }
 
+function threadSummary(thread, archived, sharedRuntime) {
+  const status = thread.status?.type;
+  const live = sharedRuntime && (status === 'active' || status === 'idle');
+  return {
+    session: thread.id, title: thread.name || thread.preview || 'Untitled Codex thread',
+    cwd: thread.cwd, time: thread.updatedAt * 1000, status, archived,
+    presence: archived ? 'archived' : live ? 'live' : sharedRuntime ? 'saved' : 'unknown',
+  };
+}
+
+export async function findCodexThread(id, explicit) {
+  const socket = codexHostSocket(explicit);
+  const rpc = threadHost(process.cwd(), socket);
+  try {
+    await rpc.start();
+    const { data } = await rpc.request('thread/list', {
+      includedThreadIds: [id], limit: 1, archived: false,
+      currentAccountOnly: true, sourceKinds: catalogSourceKinds,
+    });
+    const thread = data.find((item) => item.id === id);
+    if (thread) return thread.ephemeral || !thread.cwd ? null : threadSummary(thread, false, !!socket);
+    // Older hosts may ignore the ID filter and return other threads.
+    return data.length ? undefined : null;
+  } catch (error) {
+    if (/includedThreadIds/i.test(error.message) && /unknown|unexpected|invalid|unrecognized/i.test(error.message)) return undefined;
+    throw error;
+  } finally {
+    rpc.close();
+  }
+}
+
 async function listCodexThreads(rpc, sharedRuntime) {
   try {
     await rpc.start();
-    const sourceKinds = ['cli', 'vscode', 'exec', 'appServer', 'subAgent', 'subAgentReview',
-      'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther', 'unknown'];
     async function pageThrough(archived) {
       const sessions = [];
       let cursor;
       do {
         const page = await rpc.request('thread/list', {
-          limit: 100, cursor, archived, sortKey: 'updated_at', currentAccountOnly: true, sourceKinds,
+          limit: 100, cursor, archived, sortKey: 'updated_at', currentAccountOnly: true, sourceKinds: catalogSourceKinds,
         });
-        sessions.push(...page.data.filter((thread) => !thread.ephemeral).map((thread) => {
-          const status = thread.status?.type;
-          const live = sharedRuntime && (status === 'active' || status === 'idle');
-          return {
-            session: thread.id, title: thread.name || thread.preview || 'Untitled Codex thread',
-            cwd: thread.cwd, time: thread.updatedAt * 1000, status, archived,
-            presence: archived ? 'archived' : live ? 'live' : sharedRuntime ? 'saved' : 'unknown',
-          };
-        }));
+        sessions.push(...page.data.filter((thread) => !thread.ephemeral)
+          .map((thread) => threadSummary(thread, archived, sharedRuntime)));
         cursor = page.nextCursor;
       } while (cursor);
       return sessions;
@@ -154,6 +179,50 @@ async function listCodexThreads(rpc, sharedRuntime) {
 function threadHost(cwd, explicit) {
   const socket = codexHostSocket(explicit);
   return new CodexRpc(socket ? ['app-server', 'proxy', '--sock', socket] : ['app-server', '--stdio'], cwd);
+}
+
+export function nativeRelayIds(input) {
+  return [...new Set((input ?? []).flatMap(({ type, text }) => type === 'text' && typeof text === 'string'
+    ? [...text.matchAll(/^Relay Desk message ID: ([0-9a-f-]{36})\r?$/gmi)].map((match) => match[1]) : []))];
+}
+
+export async function readCodexQueues(threadIds, socket) {
+  const rpc = threadHost(process.cwd(), socket);
+  try {
+    await rpc.start({ experimentalApi: true });
+    const queues = await Promise.all(threadIds.map(async (threadId) => {
+      try {
+        const data = [];
+        let cursor;
+        do {
+          const page = await rpc.request('thread/queue/list', { threadId, cursor, limit: 50 });
+          data.push(...page.data.map(({ id, input }) => ({ id, threadId, relayIds: nativeRelayIds(input) })));
+          cursor = page.nextCursor;
+        } while (cursor);
+        return { threadId, data };
+      } catch (error) { return { threadId, error: error.message }; }
+    }));
+    return queues;
+  } finally { rpc.close(); }
+}
+
+export async function withdrawNativeMessage(threadId, messageId, socket, nativeId) {
+  const rpc = threadHost(process.cwd(), socket);
+  try {
+    await rpc.start({ experimentalApi: true });
+    let cursor;
+    do {
+      const page = await rpc.request('thread/queue/list', { threadId, cursor, limit: 50 });
+      const matches = page.data.filter(({ id, input }) => (!nativeId || id === nativeId) && nativeRelayIds(input).includes(messageId));
+      if (matches.length > 1) throw new Error('More than one native entry matched this Relay Desk request.');
+      if (matches.length === 1) {
+        const { deleted } = await rpc.request('thread/queue/delete', { threadId, queuedSubmissionId: matches[0].id });
+        return deleted;
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return false;
+  } finally { rpc.close(); }
 }
 
 export async function createNamedCodexThread(cwd, title, onCreated, socket) {
@@ -278,12 +347,17 @@ export async function steerThread(endpoint, text, codexSocket) {
 }
 
 export async function sendToCodexThread(endpoint, message, delivery, socket) {
-  if (delivery === 'live') {
-    await steerThread(endpoint, message, socket);
-    return { state: 'live-accepted', threadId: endpoint.session, link: threadLink(endpoint.session) };
+  if (delivery !== 'inbox') {
+    try {
+      await steerThread(endpoint, message, socket);
+      return { state: 'live-accepted', threadId: endpoint.session, link: threadLink(endpoint.session) };
+    } catch (error) {
+      if (delivery !== 'auto' || error.code !== 'CODEX_NO_ACTIVE_TURN') throw error;
+    }
   }
   const remote = codexHostSocket(socket);
   const args = ['queue', '--thread', endpoint.session, '--message', message];
+  if (delivery === 'auto') args.push('--resume');
   if (remote) args.push('--remote', `unix://${remote}`);
   await exec(process.env.BRIDGE_CODEX || 'codex', args, { cwd: endpoint.cwd, timeout: 20000 });
   return { state: 'codex-inbox', threadId: endpoint.session, link: threadLink(endpoint.session) };

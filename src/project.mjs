@@ -70,7 +70,11 @@ export function rebind(project, actor, selection, options) {
 export const serverName = 'leader_bridge';
 export const mcpName = 'claude-codex-bridge';
 export const mcpTitle = 'Claude Codex Bridge';
-export const mcpVersion = '1.8.0';
+export const mcpVersion = '1.12.0';
+
+export function claudeServerCommand(data) {
+  return { command: process.execPath, args: [entry, 'mcp-claude', data] };
+}
 
 export function mcpCommand(project, actor, channel = false, workspaceScoped = false) {
   const args = [entry, 'mcp', project.path, actor, workspaceScoped ? 'current' : project[actor].session];

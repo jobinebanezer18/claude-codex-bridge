@@ -3,17 +3,22 @@ import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from 'node:fs
 import { join } from 'node:path';
 import { Mailbox } from './store.mjs';
 
+const registrationGrace = 8000;
+const notificationTimeout = 'The Claude IDE hook did not confirm the live notification.';
+
 export function createIdeWake(directory, readIdentity) {
   const inboxes = new Map();
   const routes = new Map();
+  const probes = new Map();
   const folder = join(directory, 'ide-wake');
   const markerPath = (id, { session, pid }) => join(folder, `${id}-${session}-${pid}.signal`);
+  const routeSetting = (id) => id.length === 36 ? 'ide_wake_route' : `ide_wake_route:${id}`;
 
   function stored(project, id) {
     if (routes.has(id)) return routes.get(id);
     const mailbox = new Mailbox(project.dbPath, project);
     try {
-      const value = mailbox.db.prepare("SELECT value FROM project_settings WHERE name = 'ide_wake_route'").get()?.value;
+      const value = mailbox.db.prepare('SELECT value FROM project_settings WHERE name = ?').get(routeSetting(id))?.value;
       const route = value ? JSON.parse(value) : null;
       routes.set(id, route);
       return route;
@@ -23,8 +28,8 @@ export function createIdeWake(directory, readIdentity) {
   function remember(project, id, route) {
     const mailbox = new Mailbox(project.dbPath, project);
     try {
-      mailbox.db.prepare(`INSERT INTO project_settings VALUES ('ide_wake_route', ?)
-        ON CONFLICT(name) DO UPDATE SET value = excluded.value`).run(JSON.stringify(route));
+      mailbox.db.prepare(`INSERT INTO project_settings VALUES (?, ?)
+        ON CONFLICT(name) DO UPDATE SET value = excluded.value`).run(routeSetting(id), JSON.stringify(route));
       routes.set(id, route);
     } finally { mailbox.close(); }
   }
@@ -62,6 +67,7 @@ export function createIdeWake(directory, readIdentity) {
         throw new Error('Relay Desk requires a private IDE notification file.');
       }
       remember(project, id, route);
+      probes.delete(id);
       // Verify that Claude actually registered the new watch before advertising it to X1.
       for (const delay of [300, 1000, 2500, 5000]) {
         const timer = setTimeout(() => {
@@ -75,8 +81,29 @@ export function createIdeWake(directory, readIdentity) {
 
     status(project, id) {
       const route = current(project, id);
-      if (!route || (!route.verifiedAt && Date.now() - route.startedAt > 8000)) return null;
-      return { state: route.verifiedAt ? 'ready' : 'starting', mode: 'ide-hook', startedAt: route.startedAt, expiresAt: null };
+      if (!route) return null;
+      const recovering = route.lastError || Date.now() - route.startedAt > registrationGrace;
+      return {
+        state: route.verifiedAt ? 'ready' : recovering ? 'rechecking' : 'starting',
+        mode: 'ide-hook', startedAt: route.startedAt, expiresAt: null,
+        ...(route.lastError ? { error: route.lastError } : {}),
+      };
+    },
+
+    recheck(project, id) {
+      const route = current(project, id);
+      if (!route || route.verifiedAt) {
+        probes.delete(id);
+        return;
+      }
+      const now = Date.now();
+      if (!route.lastError && now - route.startedAt <= registrationGrace) return;
+      const previous = probes.get(id);
+      if (previous?.route === route && previous.nextAt > now) return;
+      const delay = previous?.route === route ? Math.min(previous.delay * 2, 60000) : 5000;
+      probes.set(id, { route, nextAt: now + delay, delay });
+      // A pulse verifies the file watch without adding any message to its inbox.
+      try { pulse(id, route); } catch { /* The next check can recover a transient write failure. */ }
     },
 
     drain(project, id, identity, file) {
@@ -84,7 +111,9 @@ export function createIdeWake(directory, readIdentity) {
       if (!route || route.pid !== identity.pid || file !== markerPath(id, route)) return [];
       if (!route.verifiedAt) {
         route.verifiedAt = Date.now();
+        delete route.lastError;
         remember(project, id, route);
+        probes.delete(id);
       }
       const pending = inboxes.get(id);
       if (!pending) return [];
@@ -112,9 +141,10 @@ export function createIdeWake(directory, readIdentity) {
         const timer = setTimeout(() => {
           if (current(project, id) === route) {
             route.verifiedAt = null;
+            route.lastError = notificationTimeout;
             try { remember(project, id, route); } catch { /* Keep the unverified route in memory. */ }
           }
-          finish(new Error('The Claude IDE hook did not confirm the live notification.'));
+          finish(new Error(notificationTimeout));
         }, 6500);
         pending.set(messageId, { session: route.session, text, accept: () => finish(), reject: finish });
         try { pulse(id, route); } catch (error) { finish(error); }

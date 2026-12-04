@@ -6,11 +6,12 @@ import { createConnection, createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { entry, loadProject, monitorInstructions, promptFor, rebind } from './project.mjs';
-import { Mailbox, view } from './store.mjs';
+import { Mailbox, teamKey, view } from './store.mjs';
 import { steerCodex } from './codex.mjs';
 import { threadId } from './thread-tools.mjs';
 import { claudeRegistries } from './claude-profiles.mjs';
 import { createIdeWake } from './ide-wake.mjs';
+import { claudePeerRoute, namedClaudePeers } from './claude-team.mjs';
 
 const socketPath = (directory) => join('/tmp', `relay-desk-${process.getuid()}-${createHash('sha256').update(directory).digest('hex').slice(0, 16)}`, 'live.sock');
 const monitorDuration = 30 * 60 * 1000;
@@ -113,7 +114,7 @@ function monitorProject(project, identity) {
   } finally { mailbox.close(); }
 }
 
-export async function serveLive({ directory, resolveProject, manageThread, projectStatus, projectWork, workerReceipt, workerReport }) {
+export async function serveLive({ directory, resolveProject, manageThread, projectStatus, projectWork, workerReceipt, workerReport, manageClaudeTeam, workerClaudeTeam }) {
   const path = socketPath(directory);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const owner = lstatSync(dirname(path));
@@ -158,7 +159,7 @@ export async function serveLive({ directory, resolveProject, manageThread, proje
         const { project: id, type, actor, session, pid, action, input, grant, persistent } = JSON.parse(line);
         if (type === 'catalog') {
           const identity = assertClaudeSession(session, pid, directory);
-          if (!['list', 'create', 'message', 'projects', 'create-project', 'claude-sessions', 'direct-status', 'diagnostics', 'recover'].includes(action)) {
+          if (!['list', 'create', 'message', 'projects', 'create-project', 'claude-sessions', 'direct-status', 'direct-queue', 'direct-cancel', 'diagnostics', 'recover'].includes(action)) {
             throw new Error('Unsupported standalone Codex operation.');
           }
           const result = await manageThread(null, action, input, undefined, identity);
@@ -166,24 +167,39 @@ export async function serveLive({ directory, resolveProject, manageThread, proje
           return;
         }
         if (type === 'codex-report') {
-          const result = workerReport(session, input?.id, grant, input?.disposition, input?.body);
+          const result = await workerReport(session, input?.id, grant, input?.disposition, input?.body, input?.verdicts);
           socket.end(JSON.stringify(result) + '\n');
           return;
         }
         if (type === 'codex-receipt') {
-          const result = workerReceipt(session, input?.id, grant);
+          const result = await workerReceipt(session, input?.id, grant);
           socket.end(JSON.stringify(result) + '\n');
+          return;
+        }
+        if (type === 'claude-team') {
+          const identity = assertClaudeSession(session, pid, directory);
+          socket.end(JSON.stringify(await manageClaudeTeam(identity, action, input)) + '\n');
+          return;
+        }
+        if (type === 'codex-claude-team') {
+          socket.end(JSON.stringify(await workerClaudeTeam(session, grant, action, input)) + '\n');
           return;
         }
         let project = resolveProject(id);
         if (type === 'ide-watch') {
           const identity = assertClaudeSession(session, pid, directory);
+          const name = identity.name?.trim();
+          const matches = session !== project.c1.session && name && teamKey(name) !== teamKey(project.c1.title || '')
+            ? namedClaudePeers(project, liveClaudeIdentities(directory)).filter((peer) => teamKey(peer.name.trim()) === teamKey(name)) : [];
+          const isPeer = matches.length === 1 && matches[0].sessionId === session;
           if (action === 'register') {
-            project = monitorProject(project, identity);
-            socket.end(JSON.stringify({ path: project && ideWake.register(project, id, identity) }) + '\n');
-          } else if (action === 'drain' && session === project.c1.session) {
-            const messages = ideWake.drain(project, id, identity, input?.filePath);
-            if (ideWake.status(project, id)?.state === 'ready') {
+            const lead = monitorProject(project, identity);
+            const route = lead ? { project: lead, id } : isPeer ? claudePeerRoute(project, id, identity) : null;
+            socket.end(JSON.stringify({ path: route && ideWake.register(route.project, route.id, identity) }) + '\n');
+          } else if (action === 'drain' && (session === project.c1.session || isPeer)) {
+            const route = claudePeerRoute(project, id, identity);
+            const messages = ideWake.drain(route.project, route.id, identity, input?.filePath);
+            if (route.id === id && ideWake.status(project, id)?.state === 'ready') {
               const oldMonitor = watcherFor(project, id);
               if (oldMonitor) retireWatcher(id, oldMonitor, 'replaced');
               revokeGrant(id);
@@ -256,7 +272,7 @@ export async function serveLive({ directory, resolveProject, manageThread, proje
           return;
         }
         if (type === 'thread') {
-          if (actor === 'x1' && action === 'team-send' && session === project.x1.session) {
+          if (actor === 'x1' && ['team-send', 'claude-team-send', 'claude-team-status', 'claude-team-list'].includes(action) && session === project.x1.session) {
             const result = await manageThread(id, action, input, undefined, undefined, session);
             socket.end(JSON.stringify(result) + '\n');
             return;
@@ -385,12 +401,32 @@ export async function serveLive({ directory, resolveProject, manageThread, proje
     return ideWake.status(project, id)?.state === 'ready' ? 'ide-hook' : watcherFor(project, id);
   }
 
-  function notifyClaude(project, id, route, message) {
-    const text = `Relay Desk message ${message.id}. ${message.subject}: ${message.body.slice(0, 600)}. Call bridge_status with this ID for the full message, then bridge_acknowledge.`;
-    if (route === 'ide-hook') return ideWake.notify(project, id, message.id, text);
+  function writeClaudeNotification(project, id, route, eventId, text) {
+    if (route === 'ide-hook') return ideWake.notify(project, id, eventId, text);
     return new Promise((resolve, reject) => {
       route.socket.write(JSON.stringify({ message: text }) + '\n', (error) => error ? reject(error) : resolve());
     });
+  }
+
+  function notifyClaude(project, id, route, message) {
+    const text = `Relay Desk message ${message.id}. ${message.subject}: ${message.body.slice(0, 600)}. Call bridge_status with this ID for the full message, then bridge_acknowledge.`;
+    return writeClaudeNotification(project, id, route, message.id, text);
+  }
+
+  async function notifyCodexResponse(id, event, dispatch) {
+    let project;
+    try { project = resolveProject(id); } catch { return 'offline'; }
+    const route = claudeRoute(project, id);
+    if (!route) return 'offline';
+    const worker = dispatch.workerAlias || `Codex chat ${dispatch.threadId}`;
+    const verdicts = dispatch.outcome?.verdicts?.slice(0, 5)
+      .map(({ key, commit, verdict }) => `${key}: ${verdict} (${commit})`).join('\n');
+    const headline = event === 'reply'
+      ? `Relay Desk: ${worker} reported ${dispatch.outcome.disposition}. ${verdicts || dispatch.outcome.report.slice(0, 600)}`
+      : `Relay Desk: ${worker} acknowledged your message.`;
+    const text = `${headline}\nDispatch ${dispatch.id}. Use codex_delivery_status with this message ID for the record.`;
+    await writeClaudeNotification(project, id, route, `${dispatch.id}:${event}`, text);
+    return 'live-accepted';
   }
 
   async function deliverQueuedClaude(project, id) {
@@ -419,8 +455,12 @@ export async function serveLive({ directory, resolveProject, manageThread, proje
       if (receipt) return view(receipt, mailbox.binding());
       const route = actor === 'x1' ? claudeRoute(project, id) : null;
       if (actor === 'x1' && !route) {
-        if (monitorStatus(project, id).state === 'starting') {
+        const monitor = monitorStatus(project, id);
+        if (monitor.state === 'starting') {
           throw new Error('C1’s Monitor is starting. Retry once monitorReady is true. Nothing was queued.');
+        }
+        if (monitor.state === 'rechecking') {
+          throw new Error('Relay Desk is rechecking C1’s Antigravity listener. Retry once monitorReady is true. Nothing was queued.');
         }
         throw new Error('C1 has no live Monitor in Antigravity. Nothing was queued.');
       }
@@ -481,6 +521,26 @@ export async function serveLive({ directory, resolveProject, manageThread, proje
 
   return {
     ready: (project, id) => !!claudeRoute(project, id),
+    recheckClaude: ideWake.recheck,
+    peerStatus(project, id, identity) {
+      const route = claudePeerRoute(project, id, identity);
+      return route.id === id ? monitorStatus(project, id) : ideWake.status(route.project, route.id);
+    },
+    recheckPeer(project, id, identity) {
+      const route = claudePeerRoute(project, id, identity);
+      ideWake.recheck(route.project, route.id);
+    },
+    async notifyClaudePeer(project, id, identity, message) {
+      const route = claudePeerRoute(project, id, identity);
+      if (route.id !== id) ideWake.recheck(route.project, route.id);
+      const available = route.id === id ? claudeRoute(project, id) :
+        ideWake.status(route.project, route.id)?.state === 'ready' && 'ide-hook';
+      if (!available) return false;
+      const text = `Relay Desk teammate request ${message.id}. ${message.subject}. Use bridge_claude_status with this ID, then bridge_claude_reply to answer.`;
+      await writeClaudeNotification(route.project, route.id, available, message.id, text);
+      return true;
+    },
+    notifyCodexResponse,
     monitorStatus,
     sendNow,
     deliverQueuedClaude,
@@ -567,12 +627,20 @@ export function requestCatalog(directory, session, action, input) {
   return requestBridge(null, { type: 'catalog', pid: process.ppid, session, action, input }, 85000, directory);
 }
 
+export function requestClaudeTeam(directory, session, action, input) {
+  return requestBridge(null, { type: 'claude-team', session, pid: process.ppid, action, input }, 10000, directory);
+}
+
+export function requestWorkerClaudeTeam(directory, session, action, input, grant) {
+  return requestBridge(null, { type: 'codex-claude-team', session, action, input, grant }, 10000, directory);
+}
+
 export function acknowledgeDirectCodex(directory, session, id, grant) {
   return requestBridge(null, { type: 'codex-receipt', session, input: { id }, grant }, 8000, directory);
 }
 
-export function reportDirectCodex(directory, session, id, grant, disposition, body) {
-  return requestBridge(null, { type: 'codex-report', session, input: { id, disposition, body }, grant }, 8000, directory);
+export function reportDirectCodex(directory, session, id, grant, disposition, body, verdicts) {
+  return requestBridge(null, { type: 'codex-report', session, input: { id, disposition, body, verdicts }, grant }, 8000, directory);
 }
 
 export async function watchInClaude(file, setupFile) {

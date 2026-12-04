@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { z } from 'zod';
-import { acknowledgeDirectCodex, readBridgeClaudeIdentity, reportDirectCodex, resolveWorkspaceC1 } from '../src/live.mjs';
+import { acknowledgeDirectCodex, readBridgeClaudeIdentity, reportDirectCodex, requestProjectStatus, requestWorkerClaudeTeam, resolveWorkspaceC1 } from '../src/live.mjs';
 import { addClaudeProfile } from '../src/claude-profiles.mjs';
 import { directDispatches, readDirectReceipt } from '../src/dispatch.mjs';
 import { createIdeWake } from '../src/ide-wake.mjs';
@@ -20,7 +20,7 @@ import { startBridge } from '../src/service.mjs';
 import { deliverCodex, sendToCodexThread, steerCodex } from '../src/codex.mjs';
 import { entry, initialize, loadProject, mcpCommand, rebind } from '../src/project.mjs';
 import { Mailbox, view } from '../src/store.mjs';
-import { codexRegistration } from '../src/setup.mjs';
+import { codexRegistration, isPreviousClaudeServer } from '../src/setup.mjs';
 import { verifySmoke } from '../src/smoke.mjs';
 
 const assignment = { kind: 'assignment', subject: 'Backend changes', body: 'Implement the agreed change.', requestKey: 'backend-1' };
@@ -118,6 +118,44 @@ test('workspace Claude registration requires the selected parent chat before rec
   }
 });
 
+test('history offers metadata-only and bounded previews without skipping older messages', async (t) => {
+  const directory = temp(t);
+  const project = initialize(join(directory, 'history.json'), pair(directory));
+  const mailbox = new Mailbox(project.dbPath);
+  const body = 'Fixture 🌍\n'.repeat(1000);
+  const sent = Array.from({ length: 20 }, (_, i) => mailbox.send('c1', { ...assignment, body, requestKey: `history-${i}` }));
+  const latest = sent.at(-1);
+  mailbox.send('x1', { kind: 'update', subject: 'Related note', body, parentId: latest.id, requestKey: 'history-related' });
+  const c1 = await connect(project, 'c1', false);
+  try {
+    const recent = await tool(c1, 'bridge_history');
+    assert.equal(recent.length, 10);
+    assert.ok(recent.every((row) => row.body.length <= 161 && row.bodyTruncated));
+
+    const metadata = await tool(c1, 'bridge_history', { limit: 3, previewChars: 0 });
+    assert.equal(metadata.length, 3);
+    assert.ok(metadata.every((row) => row.id && row.state && row.body === undefined && row.stateMeaning === undefined));
+
+    const history = [];
+    let before;
+    for (let page = 0; page < 10; page++) {
+      const rows = await tool(c1, 'bridge_history', { limit: 100, previewChars: 500, before });
+      if (!rows.length) break;
+      assert.ok(Buffer.byteLength(JSON.stringify(rows)) <= 8000);
+      history.push(...rows);
+      before = rows.at(-1).cursor;
+    }
+    assert.deepEqual(history.filter((row) => row.kind === 'assignment').map((row) => row.id), sent.map((row) => row.id).reverse());
+    assert.equal((await tool(c1, 'bridge_status', { id: latest.id })).related.length, 1);
+    const detail = await tool(c1, 'bridge_status', { id: latest.id, includeRelated: false });
+    assert.equal(detail.body, body);
+    assert.deepEqual(detail.related, []);
+  } finally {
+    await c1.close();
+    mailbox.close();
+  }
+});
+
 test('channel emits a notification with the message ID and tracks confirmation', async (t) => {
   const directory = temp(t);
   const project = initialize(join(directory, 'main.json'), pair(directory));
@@ -131,7 +169,10 @@ test('channel emits a notification with the message ID and tracks confirmation',
     }), (event) => { notification = event; });
   });
   try {
-    for (let i = 0; i < 150 && !notification; ++i) await setTimeout(20);
+    for (let i = 0; i < 200; ++i) {
+      if (notification && mailbox.find(queued.id).state === 'notified') break;
+      await setTimeout(20);
+    }
     assert.equal(notification?.params.meta.message_id, queued.id);
     assert.match(notification.params.content, /Review the fixture commit/);
     assert.equal(mailbox.find(queued.id).state, 'notified');
@@ -170,6 +211,62 @@ test('Codex adapter serializes delivery, reads the final result, and avoids blin
     delete process.env.FIXTURE_CODEX_STATE;
     delete process.env.FIXTURE_TURN_STATE;
     mailbox.close();
+  }
+});
+
+test('automatic X1 delivery defaults on, retries before submission, and respects a saved pause', async (t) => {
+  const directory = temp(t);
+  const project = initialize(join(directory, `${randomUUID()}.json`), pair(directory));
+  const paused = initialize(join(directory, `${randomUUID()}.json`), pair(directory, 'Paused'));
+  const mailbox = new Mailbox(project.dbPath);
+  const pausedMailbox = new Mailbox(paused.dbPath);
+  pausedMailbox.setAutoWake(false);
+  const handoff = mailbox.send('c1', assignment);
+  const pausedHandoff = pausedMailbox.send('c1', assignment);
+  const environment = {
+    BRIDGE_CODEX: fileURLToPath(new URL('./fixtures/codex.mjs', import.meta.url)),
+    FIXTURE_CODEX_STATE: 'systemError',
+  };
+  const previous = Object.fromEntries(Object.keys(environment).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, environment);
+  const status = (target) => requestProjectStatus(target, 'x1', target.x1.session);
+  let service;
+  try {
+    service = await startBridge({ directory });
+    assert.equal((await status(project)).running, true);
+    assert.equal((await status(paused)).running, false);
+    let current;
+    for (let attempt = 0; attempt < 160; attempt++) {
+      current = await status(project);
+      if (current.deliveryError) break;
+      await setTimeout(25);
+    }
+    assert.match(current.deliveryError, /reports a system error/);
+    assert.equal(current.running, true);
+    assert.equal(current.deliveryWaiting, true);
+    assert.equal(mailbox.autoWake(), true);
+    assert.equal(mailbox.find(handoff.id).state, 'pending');
+
+    process.env.FIXTURE_CODEX_STATE = 'idle';
+    const now = Date.now;
+    const clock = t.mock.method(Date, 'now', () => now() + 31000);
+    try {
+      for (let attempt = 0; attempt < 160 && mailbox.find(handoff.id).state !== 'delivered'; attempt++) {
+        await setTimeout(25);
+      }
+      assert.equal(mailbox.find(handoff.id).state, 'delivered');
+      assert.equal(mailbox.status(handoff.id).related[0].body, 'Verified on the fixture commit.');
+      assert.equal((await status(project)).deliveryError, null);
+      assert.equal(pausedMailbox.find(pausedHandoff.id).state, 'pending');
+    } finally { clock.mock.restore(); }
+  } finally {
+    await service?.close();
+    mailbox.close();
+    pausedMailbox.close();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -222,6 +319,9 @@ test('send-now reaches the verified Claude monitor and fails with no queue when 
   const directory = temp(t);
   const id = randomUUID();
   const project = initialize(join(directory, `${id}.json`), pair(directory));
+  const delivery = new Mailbox(project.dbPath);
+  delivery.setAutoWake(false);
+  delivery.close();
   const registry = join(directory, 'sessions');
   mkdirSync(registry);
   writeFileSync(join(registry, `${process.pid}.json`),
@@ -390,6 +490,9 @@ test('verified C1 manages threads and project controls through MCP', async (t) =
   mkdirSync(pidDirectory);
   const id = randomUUID();
   const project = initialize(join(directory, `${id}.json`), pair(directory));
+  const delivery = new Mailbox(project.dbPath);
+  delivery.setAutoWake(false);
+  delivery.close();
   const registry = join(pidDirectory, `${process.pid}.json`);
   const setClaude = (sessionId) => writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId }));
   const catalog = join(directory, 'catalog.json');
@@ -442,12 +545,12 @@ test('verified C1 manages threads and project controls through MCP', async (t) =
     const independent = new Client({ name: 'catalog-test', version: '1.0.0' });
     const capture = join(directory, 'standalone-inbox.txt');
     process.env.FIXTURE_NATIVE_QUEUE = capture;
+    process.env.FIXTURE_REQUIRE_RESUME = '1';
     await independent.connect(new StdioClientTransport({
       command: process.execPath, args: [entry, 'mcp-codex', directory], env: { ...process.env }, stderr: 'pipe',
     }));
     try {
-      const input = { threadId: created.thread.session, message: 'Unpaired worker test',
-        delivery: 'inbox', requestKey: 'worker-assignment' };
+      const input = { threadId: created.thread.session, message: 'Unpaired worker test', requestKey: 'worker-assignment' };
       const result = await tool(independent, 'codex_send_thread', input);
       assert.equal(result.threadId, created.thread.session);
       assert.equal(result.state, 'codex-inbox');
@@ -473,6 +576,7 @@ test('verified C1 manages threads and project controls through MCP', async (t) =
       assert.equal(loadProject(project.path).x1.session, original.id);
     } finally {
       delete process.env.FIXTURE_NATIVE_QUEUE;
+      delete process.env.FIXTURE_REQUIRE_RESUME;
       await independent.close();
     }
   } finally {
@@ -493,6 +597,9 @@ test('recovery rotates both leads, transfers only selected work, and keeps worke
   const secondId = randomUUID();
   const project = initialize(join(directory, `${projectId}.json`), pair(directory));
   const second = initialize(join(directory, `${secondId}.json`), pair(secondFolder));
+  const delivery = new Mailbox(project.dbPath);
+  delivery.setAutoWake(false);
+  delivery.close();
   const registry = join(directory, 'sessions');
   mkdirSync(registry);
   const claude = (sessionId, name, cwd = directory) => writeFileSync(join(registry, `${process.pid}.json`),
@@ -695,7 +802,7 @@ test('session Monitor follows the verified IDE tab across clear and stops when t
   }
 });
 
-test('a standalone Claude catalog creates an optional project from its verified chat', async (t) => {
+test('one Claude MCP connection discovers, pairs, and recovers projects without a reload', async (t) => {
   const directory = temp(t);
   const registry = join(directory, 'sessions');
   mkdirSync(registry);
@@ -713,19 +820,33 @@ test('a standalone Claude catalog creates an optional project from its verified 
   const service = await startBridge({ directory });
   const client = new Client({ name: 'standalone-test', version: '1.0.0' });
   await client.connect(new StdioClientTransport({
-    command: process.execPath, args: [entry, 'mcp-codex', directory], env: { ...process.env }, stderr: 'pipe',
+    command: process.execPath, args: [entry, 'mcp-claude', directory], env: { ...process.env }, stderr: 'pipe',
   }));
   try {
     writeFileSync(join(directory, `${randomUUID()}.json`), '{ broken project');
     assert.deepEqual(await tool(client, 'bridge_projects'), []);
     assert.equal((await tool(client, 'bridge_diagnostics')).invalidProjects.length, 1);
+    assert.equal((await tool(client, 'codex_threads')).threads[0].session, target);
+    await assert.rejects(tool(client, 'bridge_work'), /not paired/);
+    await assert.rejects(tool(client, 'bridge_recover'), /Choose a project ID/);
     const result = await tool(client, 'bridge_project_create', { name: 'MCP-only project', threadId: target });
     assert.equal(result.c1.session, session);
     assert.equal(result.x1.session, target);
+    assert.equal(result.running, true);
     assert.match(result.setup.claudeCommand, /mcp add-json/);
     assert.equal(result.setup.claudeName, 'claude-codex-bridge');
     assert.equal((await tool(client, 'bridge_projects'))[0].id, result.id);
+    assert.equal((await tool(client, 'bridge_context')).role, 'C1');
+    assert.equal((await tool(client, 'bridge_work')).project, 'MCP-only project');
+    assert.equal((await tool(client, 'codex_threads')).currentX1, target);
+    assert.equal((await tool(client, 'bridge_recover', { prepareMonitor: false })).id, result.id);
     await assert.rejects(tool(client, 'bridge_project_create', { name: 'Duplicate', threadId: target }), /already assigned/);
+    const registryFile = join(registry, `${process.pid}.json`);
+    const replacement = randomUUID();
+    writeFileSync(registryFile, JSON.stringify({ pid: process.pid, sessionId: replacement, name: 'observer', cwd: directory }));
+    await assert.rejects(tool(client, 'bridge_work'), /not paired/);
+    writeFileSync(registryFile, JSON.stringify({ pid: process.pid, sessionId: replacement, name: 'c1', cwd: directory }));
+    assert.equal((await tool(client, 'bridge_recover', { prepareMonitor: false })).c1.session, replacement);
   } finally {
     await client.close();
     await service.close();
@@ -733,6 +854,253 @@ test('a standalone Claude catalog creates an optional project from its verified 
     delete process.env.BRIDGE_CODEX;
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previous;
+  }
+});
+
+test('Claude setup recognizes only obsolete registrations for this checkout and workspace', (t) => {
+  const directory = temp(t);
+  const id = randomUUID();
+  const project = initialize(join(directory, `${id}.json`), pair(directory));
+  const scoped = { type: 'stdio', ...mcpCommand(project, 'c1', false, true) };
+  const catalog = { type: 'stdio', command: process.execPath, args: [entry, 'mcp-codex', directory] };
+  assert.equal(isPreviousClaudeServer('claude-codex-bridge', scoped, directory, directory), true);
+  assert.equal(isPreviousClaudeServer(`leader_bridge_${id.slice(0, 8)}`, scoped, directory, directory), true);
+  assert.equal(isPreviousClaudeServer('claude-codex-bridge-catalog', catalog, directory, directory), true);
+  assert.equal(isPreviousClaudeServer('convex', scoped, directory, directory), false);
+  assert.equal(isPreviousClaudeServer('claude-codex-bridge', scoped, '/', directory), false);
+  assert.equal(isPreviousClaudeServer('claude-codex-bridge', { ...scoped, env: { CUSTOM: '1' } }, directory, directory), false);
+});
+
+test('Codex receipts and reports notify the paired Claude lead without losing offline results or replaying notices', async (t) => {
+  const directory = temp(t);
+  const id = randomUUID();
+  const project = initialize(join(directory, `${id}.json`), pair(directory));
+  mkdirSync(join(directory, 'sessions'));
+  writeFileSync(join(directory, 'sessions', `${process.pid}.json`), JSON.stringify({
+    pid: process.pid, sessionId: project.c1.session, name: project.c1.title, cwd: directory,
+  }));
+  const catalog = join(directory, 'codex-catalog.json');
+  const worker = randomUUID();
+  const archived = randomUUID();
+  writeFileSync(catalog, JSON.stringify([{ id: worker, cwd: directory, name: 'Worker', updatedAt: 1 },
+    { id: archived, cwd: directory, name: 'Archived worker', updatedAt: 1, archived: true }]));
+  const settings = { CLAUDE_CONFIG_DIR: directory, FIXTURE_CATALOG: catalog, FIXTURE_NATIVE_QUEUE: join(directory, 'queue.log'),
+    FIXTURE_REQUIRE_EXACT_THREAD_LOOKUP: '1', BRIDGE_CODEX: fileURLToPath(new URL('./fixtures/codex.mjs', import.meta.url)) };
+  const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, settings);
+  const service = await startBridge({ directory });
+  const claude = new Client({ name: 'receipt-fixture', version: '1.0.0' });
+  const codex = await connect(project, 'x1', false);
+  let monitor;
+  try {
+    await claude.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'mcp-claude', directory], env: { ...process.env }, stderr: 'pipe' }));
+    const input = { threadId: worker, message: 'Do the task', delivery: 'inbox', requestKey: 'fixture-worker' };
+    await assert.rejects(tool(claude, 'codex_send_thread', { ...input, threadId: archived }), /non-archived local Codex thread/);
+    const dispatch = await tool(claude, 'codex_send_thread', input);
+    const token = readDirectReceipt(directory, dispatch.id, worker);
+    const ack = () => acknowledgeDirectCodex(directory, worker, dispatch.id, token);
+    const report = () => reportDirectCodex(directory, worker, dispatch.id, token, 'completed', 'Fixture completed.');
+    assert.equal((await ack()).notification, 'offline');
+    const saved = await report();
+    assert.equal(saved.notification, 'offline');
+    assert.equal(saved.outcome.report, 'Fixture completed.');
+    const uncertain = await tool(claude, 'codex_send_thread', { ...input, requestKey: 'uncertain-worker' });
+    await reportDirectCodex(directory, worker, uncertain.id, readDirectReceipt(directory, uncertain.id, worker), 'completed', 'Uncertain notice.');
+    const ops = new DatabaseSync(join(directory, 'thread-operations.sqlite'));
+    ops.prepare("UPDATE direct_notices SET state='uncertain' WHERE dispatch_id=? AND event='reply'").run(uncertain.id);
+    ops.close();
+    const { prompt } = await tool(claude, 'bridge_monitor_setup');
+    const grant = prompt.match(/'([^']+monitor-grants[^']+[.]json)'\. Run it promptly/)[1];
+    monitor = spawn(process.execPath, [entry, 'live-watch', project.path, grant], { env: { ...process.env } });
+    let received = '';
+    monitor.stdout.on('data', (chunk) => { received += chunk; });
+    monitor.stderr.resume();
+    for (let i = 0; i < 80 && !(await tool(claude, 'bridge_connection_status')).monitorReady; i++) await setTimeout(25);
+    for (let i = 0; i < 160 && !received.includes('Fixture completed.'); i++) await setTimeout(25);
+    assert.match(received, /Fixture completed\./);
+    assert.doesNotMatch(received, /Uncertain notice/);
+    assert.equal((await tool(claude, 'codex_delivery_status', { messageId: uncertain.id })).notifications.reply, 'uncertain');
+    assert.equal((await ack()).notification, 'live-accepted');
+    assert.equal((await report()).notification, 'live-accepted');
+    assert.equal((await report()).notification, 'live-accepted');
+    assert.equal((await ack()).notification, 'live-accepted');
+    const handoff = await tool(claude, 'bridge_send', assignment);
+    assert.equal((await tool(codex, 'bridge_acknowledge', { id: handoff.id })).notification, 'live-accepted');
+    for (let i = 0; i < 80 && !received.includes('Codex acknowledged the handoff'); i++) await setTimeout(25);
+    assert.equal(received.match(/acknowledged your message/g)?.length, 1);
+    assert.equal(received.match(/Fixture completed\./g)?.length, 1);
+    assert.match(received, /Codex acknowledged the handoff/);
+    const stored = await tool(claude, 'codex_delivery_status', { messageId: dispatch.id });
+    assert.deepEqual(stored.notifications, { acknowledgment: 'live-accepted', reply: 'live-accepted' });
+  } finally {
+    monitor?.kill();
+    await claude.close();
+    await codex.close();
+    await service.close();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('C1 can see a waiting worker, replace queued work, and compare pinned verdicts', async (t) => {
+  const directory = temp(t);
+  const id = randomUUID();
+  const project = initialize(join(directory, `${id}.json`), pair(directory));
+  const worker = randomUUID();
+  const oneOff = randomUUID();
+  const transcript = join(directory, 'worker.jsonl');
+  const timestamp = '2026-12-02T06:50:00.000Z';
+  writeFileSync(transcript, [
+    { type: 'event_msg', timestamp, payload: { type: 'task_started' } },
+    { type: 'response_item', timestamp,
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check the pinned review' }] } },
+    { type: 'response_item', timestamp, payload: { type: 'function_call', name: 'exec_command', call_id: 'sleep', arguments: '{"cmd":"sleep 60"}' } },
+  ].map((line) => JSON.stringify(line)).join('\n'));
+  mkdirSync(join(directory, 'sessions'));
+  writeFileSync(join(directory, 'sessions', `${process.pid}.json`), JSON.stringify({
+    pid: process.pid, sessionId: project.c1.session, name: project.c1.title, cwd: directory,
+  }));
+  const catalog = join(directory, 'codex-catalog.json');
+  writeFileSync(catalog, JSON.stringify([{ id: worker, cwd: directory, name: 'Project X4', path: transcript, updatedAt: 1 },
+    { id: project.x1.session, cwd: directory, name: 'Project X1', updatedAt: 1 },
+    { id: oneOff, cwd: directory, name: 'One-off', preview: '', status: { type: 'notLoaded' }, updatedAt: 1 }]));
+  const queue = join(directory, 'queue.json');
+  writeFileSync(queue, '[]');
+  const settings = { CLAUDE_CONFIG_DIR: directory, FIXTURE_CATALOG: catalog, FIXTURE_BOARD_QUEUE: queue,
+    BRIDGE_CODEX: fileURLToPath(new URL('./fixtures/codex.mjs', import.meta.url)) };
+  const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, settings);
+  const service = await startBridge({ directory });
+  const c1 = new Client({ name: 'team-board-fixture', version: '1.0.0' });
+  try {
+    await c1.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'mcp-claude', directory], env: { ...process.env }, stderr: 'pipe' }));
+    await tool(c1, 'bridge_team_set', { alias: 'X4', role: 'worker', threadId: worker });
+    const items = [{ key: 'first', commit: '123456789' }, { key: 'second', commit: 'abcdef123' }];
+    const input = { alias: 'X4', kind: 'audit', subject: 'Review changes', message: 'Check two commits.', items };
+    const first = await tool(c1, 'bridge_team_send', { ...input, requestKey: 'original', urgent: true });
+    assert.equal(first.steering, 'queued-without-steering');
+    assert.equal(first.queuedBehindActiveTurn, true);
+    const board = await tool(c1, 'bridge_team_board', { timeZone: 'Asia/Kolkata' });
+    const x4 = board.workers.find(({ alias }) => alias === 'X4');
+    assert.equal(x4.waiting, true);
+    assert.equal(x4.since, '12:20');
+    assert.equal(x4.task, 'Check the pinned review');
+    assert.equal(x4.queue[0].subject, 'Review changes');
+
+    const replaced = await tool(c1, 'bridge_team_send', { ...input, kind: 'recheck', parentId: first.id,
+      requestKey: 'replacement', replacesRequestKey: 'original' });
+    assert.equal((await tool(c1, 'bridge_cancel', { requestKey: 'original' })).state, 'cancelled');
+    assert.equal(JSON.parse(readFileSync(queue)).length, 1);
+    const token = readDirectReceipt(directory, replaced.id, worker);
+    const verdicts = items.map((item) => ({ ...item, verdict: 'GO', evidencePath: 'docs/fixture.md' }));
+    await assert.rejects(reportDirectCodex(directory, worker, replaced.id, token, 'completed', 'Report', [verdicts[0]]), /match each review item/);
+    await reportDirectCodex(directory, worker, replaced.id, token, 'completed', 'Worker report', verdicts);
+
+    const lead = await tool(c1, 'bridge_team_send', { ...input, alias: 'X1', requestKey: 'lead-review' });
+    const newer = verdicts.map((item) => ({ ...item, verdict: 'NO-GO' }));
+    await reportDirectCodex(directory, project.x1.session, lead.id, readDirectReceipt(directory, lead.id, project.x1.session),
+      'completed', 'Lead report', newer);
+    await tool(c1, 'bridge_update_brief', { brief: 'Review the new release scope.' });
+    const result = await tool(c1, 'codex_delivery_status', { messageId: replaced.id });
+    assert.equal(result.delivery.state, 'acknowledged');
+    assert.equal(result.outcome.briefChanged, true);
+    assert.equal(result.outcome.verdicts.length, 2);
+    assert.ok(result.outcome.verdicts.every((item) => item.overtakenBy === lead.id && item.conflictingVerdict.verdict === 'NO-GO'));
+
+    const standalone = await tool(c1, 'codex_send_thread', { threadId: oneOff, message: 'One-off', requestKey: 'one-off', delivery: 'inbox' });
+    const entries = JSON.parse(readFileSync(queue));
+    const native = entries.find((row) => row.threadId === oneOff);
+    const unmanaged = { id: randomUUID(), threadId: oneOff, input: [{ type: 'text', text: 'A user’s independent message.' }] };
+    writeFileSync(queue, JSON.stringify([...entries, unmanaged]));
+    const latestBoard = await tool(c1, 'bridge_team_board');
+    const unopened = latestBoard.workers.find((row) => row.threadId === oneOff);
+    assert.equal(unopened.state, 'needs-opening');
+    assert.equal((await tool(c1, 'codex_delivery_status', { messageId: native.id })).id, standalone.id);
+    assert.deepEqual((await tool(c1, 'codex_queue', { threadId: oneOff })).queued.map(({ queueId }) => queueId), [native.id]);
+    await assert.rejects(tool(c1, 'codex_cancel_queued', { messageId: unmanaged.id, threadId: oneOff }), /not found in this scope/);
+    await assert.rejects(tool(c1, 'bridge_cancel', { messageId: standalone.id, threadId: worker }), /different Codex chat/);
+    assert.equal((await tool(c1, 'bridge_cancel', { messageId: native.id, threadId: oneOff })).state, 'cancelled');
+    assert.equal((await tool(c1, 'codex_cancel_queued', { messageId: native.id })).state, 'cancelled');
+    assert.equal((await tool(c1, 'codex_delivery_status', { messageId: native.id })).state, 'cancelled');
+    assert.deepEqual(JSON.parse(readFileSync(queue)).filter((row) => row.threadId === oneOff), [unmanaged]);
+  } finally {
+    await c1.close();
+    await service.close();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('a Codex worker can ask a named Claude teammate and get a pinned reply without taking the lead role', async (t) => {
+  const directory = temp(t);
+  const project = initialize(join(directory, `${randomUUID()}.json`), pair(directory));
+  const worker = randomUUID();
+  const c2 = randomUUID();
+  const sessions = join(directory, 'sessions');
+  mkdirSync(sessions);
+  const register = (sessionId, name) => writeFileSync(join(sessions, `${process.pid}.json`), JSON.stringify({
+    pid: process.pid, sessionId, name, cwd: directory, kind: 'interactive', entrypoint: 'claude-vscode', procStart: 'fixture tab',
+  }));
+  register(project.c1.session, project.c1.title);
+  const catalog = join(directory, 'catalog.json');
+  writeFileSync(catalog, JSON.stringify([{ id: worker, cwd: directory, name: 'X2', updatedAt: 1 }]));
+  const settings = { CLAUDE_CONFIG_DIR: directory, FIXTURE_CATALOG: catalog, FIXTURE_NATIVE_QUEUE: join(directory, 'queue.log'),
+    BRIDGE_CODEX: fileURLToPath(new URL('./fixtures/codex.mjs', import.meta.url)) };
+  const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, settings);
+  const service = await startBridge({ directory });
+  const client = new Client({ name: 'claude-team-fixture', version: '1.0.0' });
+  async function hook(hook_event_name, fields = {}) {
+    const processHook = spawn(process.execPath, [entry, 'ide-hook', project.path]);
+    let output = '', diagnostics = '';
+    processHook.stdout.on('data', (chunk) => { output += chunk; });
+    processHook.stderr.on('data', (chunk) => { diagnostics += chunk; });
+    processHook.stdin.end(JSON.stringify({ hook_event_name, session_id: c2, ...fields }));
+    const [code] = await once(processHook, 'close');
+    return { output, diagnostics, code };
+  }
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [entry, 'mcp-claude', directory], env: { ...process.env }, stderr: 'pipe' }));
+    const dispatch = await tool(client, 'codex_send_thread', { threadId: worker, message: 'Obtain sign-off', delivery: 'inbox', requestKey: 'worker-task' });
+    const token = readDirectReceipt(directory, dispatch.id, worker);
+    register(c2, 'C2');
+    const call = (action, fields = {}) => requestWorkerClaudeTeam(directory, worker, action, { dispatchId: dispatch.id, ...fields }, token);
+    const list = await call('list');
+    assert.equal(list.find(({ name }) => name === 'C2').liveRoute, 'unregistered');
+    const input = { to: 'c2', subject: 'Sign-off needed', body: 'Review the pinned fixture commit.', requestKey: 'sign-off' };
+    await assert.rejects(requestWorkerClaudeTeam(directory, randomUUID(), 'send', { dispatchId: dispatch.id, ...input }, token), /addressed to this Codex chat/);
+    const message = await call('send', input);
+    assert.equal(message.recipient, c2);
+    assert.equal(message.state, 'pending');
+    assert.equal((await call('send', input)).id, message.id);
+    assert.equal((await tool(client, 'bridge_claude_inbox'))[0].id, message.id);
+
+    const started = await hook('SessionStart');
+    assert.equal(started.code, 0);
+    const file = JSON.parse(started.output).hookSpecificOutput.watchPaths[0];
+    assert.equal((await hook('FileChanged', { event: 'change', file_path: file })).code, 0);
+    for (let i = 0; i < 160 && (await call('status', { id: message.id })).state !== 'sending'; i++) await setTimeout(25);
+    const notice = await hook('FileChanged', { event: 'change', file_path: file });
+    assert.equal(notice.code, 2);
+    assert.match(notice.diagnostics, new RegExp(message.id));
+    assert.doesNotMatch(notice.diagnostics, /ExperimentalWarning/);
+    const reply = await tool(client, 'bridge_claude_reply', { id: message.id, body: 'Review complete for the pinned commit.' });
+    assert.equal(reply.state, 'replied');
+    assert.equal((await call('status', { id: message.id })).result, reply.result);
+    register(randomUUID(), 'C2');
+    assert.deepEqual(await tool(client, 'bridge_claude_inbox'), []);
+    assert.equal(loadProject(project.path).c1.session, project.c1.session);
+  } finally {
+    await client.close();
+    await service.close();
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -818,6 +1186,10 @@ test('unread live and Codex items survive a full inbox and known live failures c
     const queued = mailbox.send('x1', queuedRequest);
     assert.equal(queued.id, failed.id);
     assert.equal(mailbox.next('c1').id, failed.id);
+    const readManually = mailbox.send('x1', { ...queuedRequest, requestKey: 'read-manually' }, 'sending-now').message;
+    mailbox.finishLive(readManually.id, 'live-failed', 'No live route');
+    assert.ok(mailbox.inbox('c1', 5).some((item) => item.id === readManually.id));
+    assert.equal(mailbox.acknowledge('c1', readManually.id).state, 'delivered');
   } finally { mailbox.close(); }
 });
 
@@ -915,13 +1287,54 @@ test('IDE notification readiness requires the paired file hook and survives a br
   assert.equal(wake.status(reattached, id), null);
 });
 
+test('a missed IDE confirmation rechecks the same tab without replaying the message', async (t) => {
+  const directory = temp(t);
+  const id = randomUUID();
+  const project = initialize(join(directory, `${id}.json`), pair(directory));
+  const identity = { sessionId: project.c1.session, pid: process.pid, procStart: 'fixture launch', entrypoint: 'claude-vscode' };
+  const getIdentity = () => identity;
+  let wake = createIdeWake(directory, getIdentity);
+  t.after(() => wake.close());
+  const file = wake.register(project, id, identity);
+  wake.drain(project, id, identity, file);
+  const runTimeout = globalThis.setTimeout;
+  const timer = t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) =>
+    runTimeout(callback, delay === 6500 ? 15 : delay, ...args));
+  try {
+    await assert.rejects(wake.notify(project, id, randomUUID(), 'Timed-out notice'), /did not confirm/);
+  } finally { timer.mock.restore(); }
+  assert.equal(wake.status(project, id).state, 'rechecking');
+  assert.match(wake.status(project, id).error, /did not confirm/);
+  assert.equal(wake.status(project, id).expiresAt, null);
+
+  wake.close();
+  wake = createIdeWake(directory, getIdentity);
+  assert.equal(wake.status(project, id).state, 'rechecking');
+  const previous = readFileSync(file, 'utf8');
+  wake.recheck(project, id);
+  const probe = readFileSync(file, 'utf8');
+  assert.notEqual(probe, previous);
+  wake.recheck(project, id);
+  assert.equal(readFileSync(file, 'utf8'), probe);
+  assert.deepEqual(wake.drain(project, id, identity, file), []);
+  assert.equal(wake.status(project, id).state, 'ready');
+  assert.equal(wake.status(project, id).error, undefined);
+  wake.recheck(project, id);
+  assert.equal(readFileSync(file, 'utf8'), probe);
+
+  const next = wake.notify(project, id, randomUUID(), 'New notice');
+  assert.deepEqual(wake.drain(project, id, identity, file), ['New notice']);
+  await next;
+});
+
 test('direct sends retry a known no-send once and leave uncertain attempts alone', async (t) => {
   const directory = temp(t);
   const db = new DatabaseSync(':memory:');
   const host = join(directory, 'fixture-codex.sock');
   const log = join(directory, 'steering.log');
+  const inbox = join(directory, 'native-inbox.txt');
   const settings = { BRIDGE_CODEX: fileURLToPath(new URL('./fixtures/codex.mjs', import.meta.url)),
-    FIXTURE_STEER_LOG: log, FIXTURE_CODEX_STATE: 'idle' };
+    FIXTURE_STEER_LOG: log, FIXTURE_CODEX_STATE: 'idle', FIXTURE_NATIVE_QUEUE: inbox, FIXTURE_REQUIRE_RESUME: '1' };
   const previous = Object.fromEntries(Object.keys(settings).map((key) => [key, process.env[key]]));
   Object.assign(process.env, settings);
   const direct = directDispatches(db, directory);
@@ -946,6 +1359,26 @@ test('direct sends retry a known no-send once and leave uncertain attempts alone
     assert.equal(uncertain.state, 'uncertain');
     assert.equal((await direct.send('fixture', target, unconfirmed, host)).id, uncertain.id);
     assert.equal(readFileSync(log, 'utf8'), 'steer\nsteer\n');
+    await assert.rejects(direct.send('fixture', target, { ...unconfirmed, delivery: 'auto' }, host), /another direct send/);
+
+    const active = await direct.send('fixture', target, { ...args, requestKey: 'active-auto', delivery: 'auto' }, host);
+    assert.equal(active.state, 'live-accepted');
+    const unknown = await direct.send('fixture', target, { ...unconfirmed, requestKey: 'uncertain-auto', delivery: 'auto' }, host);
+    assert.equal(unknown.state, 'uncertain');
+    assert.throws(() => statSync(inbox), /ENOENT/);
+
+    process.env.FIXTURE_CODEX_STATE = 'idle';
+    const idle = { ...args, requestKey: 'idle-worker' };
+    const missed = await direct.send('fixture', target, idle, host);
+    assert.equal(missed.state, 'failed');
+    await assert.rejects(direct.send('fixture', target, { ...idle, message: 'Changed payload', delivery: 'auto' }, host), /another direct send/);
+    const recovered = await direct.send('fixture', target, { ...idle, delivery: 'auto' }, host);
+    assert.equal(recovered.id, missed.id);
+    assert.equal(recovered.state, 'codex-inbox');
+    const received = readFileSync(inbox, 'utf8');
+    assert.match(received, new RegExp(missed.id));
+    assert.equal((await direct.send('fixture', target, { ...idle, delivery: 'auto' }, host)).id, missed.id);
+    assert.equal(readFileSync(inbox, 'utf8'), received);
   } finally {
     db.close();
     for (const [key, value] of Object.entries(previous)) {

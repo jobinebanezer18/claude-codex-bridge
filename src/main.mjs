@@ -4,8 +4,8 @@ import { join, resolve } from 'node:path';
 import { readDirectReceipt } from './dispatch.mjs';
 import { closeCodexClients } from './codex.mjs';
 import { startBridge } from './service.mjs';
-import { serveCodexCatalog, serveMcp } from './mcp.mjs';
-import { acknowledgeDirectCodex, reportDirectCodex, runClaudeIdeHook, watchClaudeSession, watchInClaude } from './live.mjs';
+import { serveClaudeMcp, serveCodexCatalog, serveMcp } from './mcp.mjs';
+import { acknowledgeDirectCodex, reportDirectCodex, requestWorkerClaudeTeam, runClaudeIdeHook, watchClaudeSession, watchInClaude } from './live.mjs';
 import { replyFromX1 } from './x1-cli.mjs';
 import { loadProject } from './project.mjs';
 import { bridgeCli } from './setup.mjs';
@@ -13,6 +13,16 @@ import { verifySmoke } from './smoke.mjs';
 
 process.umask(0o077);
 const [command = 'daemon', file, actor, session, channel] = process.argv.slice(2);
+
+if (command === 'ide-hook') {
+  for (const listener of process.listeners('warning')) {
+    process.removeListener('warning', listener);
+    process.on('warning', (warning) => {
+      if (warning.name === 'ExperimentalWarning' && warning.message.startsWith('SQLite is an experimental feature')) return;
+      listener.call(process, warning);
+    });
+  }
+}
 
 try {
   if (['setup', 'doctor', 'smoke-check', 'monitor-install', 'profile-add'].includes(command)) {
@@ -25,18 +35,34 @@ try {
     const threadId = process.env.CODEX_THREAD_ID;
     const token = session || readDirectReceipt(file, actor, threadId);
     console.log(JSON.stringify(await acknowledgeDirectCodex(file, threadId, actor, token)));
-  } else if (command === 'codex-report') {
+  } else if (command === 'codex-claude-team') {
+    const threadId = process.env.CODEX_THREAD_ID;
+    if (!threadId) throw new Error('Run this from the addressed Codex chat.');
+    const token = readDirectReceipt(file, actor, threadId);
+    let json = '';
+    for await (const chunk of process.stdin.setEncoding('utf8')) {
+      json += chunk;
+      if (json.length > 24000) throw new Error('The handoff exceeds the input limit.');
+    }
+    console.log(JSON.stringify(await requestWorkerClaudeTeam(file, threadId, session, { ...JSON.parse(json || '{}'), dispatchId: actor }, token)));
+  } else if (command === 'codex-report' || command === 'codex-verdict') {
     if (!process.env.CODEX_THREAD_ID) throw new Error('Run this from the addressed Codex chat.');
     let body = '';
     for await (const chunk of process.stdin.setEncoding('utf8')) {
       body += chunk;
-      if (body.length > 24000) throw new Error('The report exceeds 24,000 characters.');
+      if (body.length > (command === 'codex-verdict' ? 80000 : 24000)) throw new Error('The report exceeds the input limit.');
     }
     const threadId = process.env.CODEX_THREAD_ID;
     const token = channel ? session : readDirectReceipt(file, actor, threadId);
-    console.log(JSON.stringify(await reportDirectCodex(file, threadId, actor, token, channel || session, body)));
+    const result = command === 'codex-verdict' ? JSON.parse(body) : null;
+    if (command === 'codex-verdict' && (!Array.isArray(result?.verdicts) || !result.verdicts.length)) throw new Error('Provide verdicts for the pinned review items.');
+    const disposition = result ? result.verdicts.every((item) => item.verdict === 'BLOCKED') ? 'blocked' : 'completed' : channel || session;
+    console.log(JSON.stringify(await reportDirectCodex(file, threadId, actor, token, disposition, result?.body ?? body, result?.verdicts)));
   } else if (command === 'x1-reply') {
     console.log(JSON.stringify(await replyFromX1(file, actor, session)));
+  } else if (command === 'mcp-claude') {
+    if (!file) throw new Error('Expected mcp-claude <Relay Desk data directory>.');
+    await serveClaudeMcp(resolve(file));
   } else if (command === 'mcp-codex') {
     if (!file) throw new Error('Expected mcp-codex <Relay Desk data directory>.');
     await serveCodexCatalog(resolve(file));
